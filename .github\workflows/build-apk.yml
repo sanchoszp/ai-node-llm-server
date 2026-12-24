@@ -1,0 +1,162 @@
+name: Build AI Node LLM Server APK (Turnip Vulkan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_cpp_ref:
+        description: 'llama.cpp git branch or tag'
+        required: false
+        default: 'master'
+      turnip_zip_url:
+        description: 'Optional direct URL to AdrenoTools Turnip .zip (leave empty for auto latest)'
+        required: false
+        default: ''
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake patchelf unzip curl python3 jq
+
+      - name: Locate Android SDK & NDK
+        id: sdk
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BT_DIR=$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)
+          PLAT_JAR=$(ls "$SDK/platforms/"android-*/android.jar | sort -V | tail -n 1)
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$SDK/ndk/"* | sort -V | tail -n 1)}}"
+          GLSLC="$NDK/shader-tools/linux-x86_64/glslc"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "BT_DIR=$BT_DIR" >> "$GITHUB_ENV"
+          echo "PLAT_JAR=$PLAT_JAR" >> "$GITHUB_ENV"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "GLSLC=$GLSLC" >> "$GITHUB_ENV"
+          ls -la "$GLSLC" "$BT_DIR/aapt2" "$PLAT_JAR"
+
+      - name: Build Vulkan-Headers & Khronos Vulkan-Loader (libvkloader.so)
+        run: |
+          mkdir -p /tmp/vk-build /tmp/vk-headers /tmp/vk-lib jniLibs/arm64-v8a
+          cd /tmp/vk-build
+
+          git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Headers.git
+          cmake -S Vulkan-Headers -B Vulkan-Headers/build -G Ninja -DCMAKE_INSTALL_PREFIX=/tmp/vk-headers
+          cmake --install Vulkan-Headers/build
+
+          git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Loader.git
+          cmake -S Vulkan-Loader -B Vulkan-Loader/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVULKAN_HEADERS_INSTALL_DIR=/tmp/vk-headers \
+            -DBUILD_TESTS=OFF \
+            -DENABLE_WERROR=OFF \
+            -DBUILD_WSI_XCB_SUPPORT=OFF \
+            -DBUILD_WSI_XLIB_SUPPORT=OFF \
+            -DBUILD_WSI_WAYLAND_SUPPORT=OFF \
+            -DBUILD_WSI_DIRECTFB_SUPPORT=OFF \
+            -DBUILD_WSI_SCREEN_QNX_SUPPORT=OFF
+          cmake --build Vulkan-Loader/build -j "$(nproc)"
+
+          VK_SO=$(find Vulkan-Loader/build -name 'libvulkan.so*' -type f | head -n 1)
+          cp "$VK_SO" /tmp/vk-lib/libvkloader.so
+          patchelf --set-soname libvkloader.so /tmp/vk-lib/libvkloader.so
+          cp /tmp/vk-lib/libvkloader.so "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvkloader.so"
+          readelf -d "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvkloader.so" | grep SONAME
+
+      - name: Fetch Mesa Turnip Adreno 6xx driver (libvulkan_freedreno.so)
+        run: |
+          mkdir -p /tmp/turnip
+          URL="${{ github.event.inputs.turnip_zip_url }}"
+          if [ -z "$URL" ]; then
+            URL=$(curl -sL "https://api.github.com/repos/K11MCH1/AdrenoToolsDrivers/releases?per_page=15" | python3 -c 'import sys,json; rels=json.load(sys.stdin); assets=[a for r in rels for a in r.get("assets",[]) if a.get("name","").lower().endswith(".zip") and "turnip" in a.get("name","").lower()]; pref=[a["browser_download_url"] for a in assets if "a6xx" in a["name"].lower() or "adreno" in a["name"].lower()]; print((pref or [a["browser_download_url"] for a in assets] or [""])[0])')
+          fi
+          echo "Downloading Turnip from: $URL"
+          curl -fL "$URL" -o /tmp/turnip/driver.zip
+          unzip -o /tmp/turnip/driver.zip -d /tmp/turnip/unpacked
+          SO=$(find /tmp/turnip/unpacked -name '*.so' -type f | head -n 1)
+          echo "Found Turnip SO: $SO"
+          cp "$SO" "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvulkan_freedreno.so"
+          patchelf --set-soname libvulkan_freedreno.so "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvulkan_freedreno.so"
+          ls -lh "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvulkan_freedreno.so"
+
+      - name: Cross-compile llama-server (Android arm64-v8a + Vulkan + ARMv8.2 dotprod/fp16)
+        run: |
+          git clone --depth 1 --branch "${{ github.event.inputs.llama_cpp_ref || 'master' }}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+dotprod+fp16" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+dotprod+fp16" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_VULKAN=ON \
+            -DGGML_OPENMP=OFF \
+            -DGGML_LLAMAFILE=OFF \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_CURL=OFF \
+            -DVulkan_INCLUDE_DIR=/tmp/vk-headers/include \
+            -DVulkan_LIBRARY=/tmp/vk-lib/libvkloader.so \
+            -DVulkan_GLSLC_EXECUTABLE="$GLSLC"
+          cmake --build /tmp/llama.cpp/build-android --target llama-server -j "$(nproc)"
+          cp /tmp/llama.cpp/build-android/bin/llama-server "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libllama_server.so"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libllama_server.so"
+          ls -lh "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/"
+
+      - name: Compile Java & Package Signed APK
+        run: |
+          mkdir -p build/gen build/classes build/dex out
+          "$BT_DIR/aapt2" compile --dir res -o build/res.zip
+          "$BT_DIR/aapt2" link -o build/unaligned.apk \
+            -I "$PLAT_JAR" \
+            --manifest AndroidManifest.xml \
+            --java build/gen \
+            build/res.zip
+
+          javac -source 11 -target 11 -classpath "$PLAT_JAR" -d build/classes \
+            $(find build/gen src -name '*.java')
+
+          "$BT_DIR/d8" --min-api 26 --lib "$PLAT_JAR" --output build/dex \
+            $(find build/classes -name '*.class')
+
+          python3 - << 'EOF'
+          import os, zipfile
+          with zipfile.ZipFile('build/unaligned.apk', 'a') as zf:
+              zf.write('build/dex/classes.dex', 'classes.dex', compress_type=zipfile.ZIP_DEFLATED)
+              for fn in sorted(os.listdir('jniLibs/arm64-v8a')):
+                  full = os.path.join('jniLibs/arm64-v8a', fn)
+                  zf.write(full, f'lib/arm64-v8a/{fn}', compress_type=zipfile.ZIP_STORED)
+          EOF
+
+          "$BT_DIR/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore build/release.p12 -storetype PKCS12 \
+            -storepass sasha2026 -keypass sasha2026 \
+            -alias ainodeserver -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=AI Node LLM Server, O=Sasha, C=UA"
+
+          "$BT_DIR/apksigner" sign \
+            --ks build/release.p12 --ks-type PKCS12 --ks-pass pass:sasha2026 \
+            --out out/ai-node-llm-server-arm64.apk build/aligned.apk
+
+          "$BT_DIR/apksigner" verify --verbose out/ai-node-llm-server-arm64.apk
+          ls -lh out/ai-node-llm-server-arm64.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-node-llm-server-arm64-apk
+          path: out/ai-node-llm-server-arm64.apk
