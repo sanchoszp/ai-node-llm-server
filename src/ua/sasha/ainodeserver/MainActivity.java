@@ -42,16 +42,30 @@ public class MainActivity extends Activity {
     private static final int REQ_STORAGE_PERM = 201;
     private static final int REQ_PICK_GGUF = 202;
 
+    private static final String[] BACKEND_CODES = new String[]{
+            NodeServerService.MODE_SYSVK_GPU,
+            NodeServerService.MODE_TURNIP_GPU,
+            NodeServerService.MODE_CPU_I8MM,
+            NodeServerService.MODE_CPU_V82
+    };
+
+    private static final String[] BACKEND_LABELS = new String[]{
+            "GPU: Системный Vulkan 1.3 + i8mm (Ace 2 Pro / S25)",
+            "GPU: Mesa Turnip Vulkan 1.3 (Adreno 6xx/7xx)",
+            "CPU: ARMv9 i8mm + dotprod (SD 8 Gen 2 / Elite)",
+            "CPU: ARMv8.2 dotprod (SD 865 / RM510B)"
+    };
+
     private TextView urlView;
     private TextView statusView;
     private TextView modelPathView;
     private TextView logView;
     private Spinner modelSpinner;
+    private Spinner backendSpinner;
     private EditText portInput;
     private EditText ctxInput;
     private EditText threadsInput;
     private EditText extraArgsInput;
-    private CheckBox gpuCheck;
     private CheckBox mtpCheck;
     private CheckBox autoStartCheck;
     private CheckBox wakeCheck;
@@ -82,7 +96,7 @@ public class MainActivity extends Activity {
         root.setPadding(32, 42, 32, 48);
 
         TextView title = new TextView(this);
-        title.setText("⚡ AI Node LLM Server v1.1 (Turnip Vulkan)");
+        title.setText("⚡ AI Node LLM Server v1.2 (Universal)");
         title.setTextColor(Color.parseColor("#38BDF8"));
         title.setTextSize(20);
         title.setTypeface(null, Typeface.BOLD);
@@ -162,14 +176,34 @@ public class MainActivity extends Activity {
         });
         root.addView(useSelectedBtn, marginTop(10));
 
+        // --- Backend selector ---
+        TextView bLbl = new TextView(this);
+        bLbl.setText("Ускоритель / режим запуска:");
+        bLbl.setTextColor(Color.parseColor("#94A3B8"));
+        bLbl.setTextSize(12);
+        bLbl.setPadding(0, 18, 0, 6);
+        root.addView(bLbl);
+
+        backendSpinner = new Spinner(this);
+        backendSpinner.setBackgroundColor(Color.parseColor("#1E293B"));
+        ArrayAdapter<String> bAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, BACKEND_LABELS);
+        backendSpinner.setAdapter(bAdapter);
+        String savedBackend = sp.getString("backend_mode", NodeServerService.getDefaultBackendMode());
+        int bIdx = 0;
+        for (int i = 0; i < BACKEND_CODES.length; i++) {
+            if (BACKEND_CODES[i].equals(savedBackend)) { bIdx = i; break; }
+        }
+        backendSpinner.setSelection(bIdx);
+        root.addView(backendSpinner);
+
         // --- Server parameters ---
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, 16, 0, 6);
+        row.setPadding(0, 14, 0, 6);
 
         portInput = makeNumInput(String.valueOf(sp.getInt("llm_port", 8080)), "Порт (8080)");
         ctxInput = makeNumInput(String.valueOf(sp.getInt("ctx_size", 4096)), "Контекст");
-        threadsInput = makeNumInput(String.valueOf(sp.getInt("threads", 6)), "Потоки");
+        threadsInput = makeNumInput(String.valueOf(sp.getInt("threads", NodeServerService.getDefaultThreads())), "Потоки");
 
         row.addView(labeledBox("Порт LLM", portInput), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams m1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -184,11 +218,9 @@ public class MainActivity extends Activity {
         LinearLayout extraBox = labeledBox("Доп. флаги llama-server (необязательно)", extraArgsInput);
         root.addView(extraBox, marginTop(8));
 
-        gpuCheck = makeCheck("GPU: Mesa Turnip Vulkan 1.3 (-ngl 99, авто-откат на CPU)", sp.getBoolean("use_gpu", true));
-        mtpCheck = makeCheck("Спекулятивное декодирование MTP (--spec-type draft-mtp)", sp.getBoolean("use_mtp", true));
-        autoStartCheck = makeCheck("Автозапуск LLM при старте пульта", sp.getBoolean("auto_start_llm", false));
+        mtpCheck = makeCheck("Спекулятивное декодирование MTP (--spec-type draft-mtp)", sp.getBoolean("use_mtp", false));
+        autoStartCheck = makeCheck("Автозапуск LLM при старте устройства", sp.getBoolean("auto_start_llm", false));
         wakeCheck = makeCheck("Держать CPU + Wi-Fi активными (WakeLock)", sp.getBoolean("keep_awake", true));
-        root.addView(gpuCheck);
         root.addView(mtpCheck);
         root.addView(autoStartCheck);
         root.addView(wakeCheck);
@@ -217,9 +249,9 @@ public class MainActivity extends Activity {
         ctrl.addView(stopBtn, stLp);
         root.addView(ctrl, marginTop(14));
 
-        Button probeBtn = makeBtn("🧪 Проверить GPU (Turnip --list-devices)", "#2563EB", Color.WHITE);
+        Button probeBtn = makeBtn("🧪 Проверить GPU (System Vulkan + Turnip)", "#2563EB", Color.WHITE);
         probeBtn.setOnClickListener(v -> {
-            NodeServerService.appendLog("Запускаю проверку GPU (Turnip)...");
+            NodeServerService.appendLog("Запускаю проверку GPU...");
             new Thread(() -> {
                 String res = NodeServerService.probeGpuDevices(this);
                 NodeServerService.appendLog("=== GPU PROBE ===\n" + res);
@@ -277,7 +309,20 @@ public class MainActivity extends Activity {
     }
 
     private void ensureStoragePermission() {
-        if (Build.VERSION.SDK_INT >= 23) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (!Environment.isExternalStorageManager()) {
+                try {
+                    Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                    i.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                    Toast.makeText(this, "Разреши доступ ко всем файлам для .gguf", Toast.LENGTH_LONG).show();
+                } catch (Throwable e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= 23) {
             if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
                     || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{
@@ -298,7 +343,6 @@ public class MainActivity extends Activity {
                     fos.write("Copy .gguf models here via USB MTP.\n".getBytes());
                 }
             }
-            // Trigger Android MTP media scanner so Windows Explorer immediately sees AINodeModels over USB!
             MediaScannerConnection.scanFile(this, new String[]{readme.getAbsolutePath()}, null, null);
         } catch (Throwable ignored) {}
     }
@@ -317,7 +361,6 @@ public class MainActivity extends Activity {
         roots.add(getExternalFilesDir(null));
         roots.add(getFilesDir());
 
-        // Also check microSD / external volumes under /storage/
         File storageRoot = new File("/storage");
         File[] vols = storageRoot.listFiles();
         if (vols != null) {
@@ -432,14 +475,16 @@ public class MainActivity extends Activity {
     private void saveSettings(SharedPreferences sp) {
         int port = parseInt(portInput.getText().toString(), 8080);
         int ctx = parseInt(ctxInput.getText().toString(), 4096);
-        int thr = parseInt(threadsInput.getText().toString(), 6);
+        int thr = parseInt(threadsInput.getText().toString(), NodeServerService.getDefaultThreads());
         String extra = extraArgsInput.getText().toString().trim();
+        int bPos = backendSpinner.getSelectedItemPosition();
+        String bCode = (bPos >= 0 && bPos < BACKEND_CODES.length) ? BACKEND_CODES[bPos] : NodeServerService.getDefaultBackendMode();
         sp.edit()
                 .putInt("llm_port", port)
                 .putInt("ctx_size", ctx)
                 .putInt("threads", thr)
                 .putString("extra_args", extra)
-                .putBoolean("use_gpu", gpuCheck.isChecked())
+                .putString("backend_mode", bCode)
                 .putBoolean("use_mtp", mtpCheck.isChecked())
                 .putBoolean("auto_start_llm", autoStartCheck.isChecked())
                 .putBoolean("keep_awake", wakeCheck.isChecked())

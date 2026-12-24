@@ -36,6 +36,11 @@ public class NodeServerService extends Service {
     public static final String ACTION_START_LLM = "ua.sasha.ainodeserver.START_LLM";
     public static final String ACTION_STOP_LLM = "ua.sasha.ainodeserver.STOP_LLM";
 
+    public static final String MODE_SYSVK_GPU = "sysvk_gpu";
+    public static final String MODE_TURNIP_GPU = "turnip_gpu";
+    public static final String MODE_CPU_I8MM = "cpu_i8mm";
+    public static final String MODE_CPU_V82 = "cpu_v82";
+
     public static volatile boolean RUNNING = false;
     public static volatile boolean LLM_RUNNING = false;
     public static volatile String ACTIVE_BACKEND = "stopped";
@@ -48,10 +53,18 @@ public class NodeServerService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
+    public static String getDefaultBackendMode() {
+        return Build.VERSION.SDK_INT >= 31 ? MODE_SYSVK_GPU : MODE_CPU_V82;
+    }
+
+    public static int getDefaultThreads() {
+        return Build.VERSION.SDK_INT >= 31 ? 6 : 4;
+    }
+
     public static void appendLog(String line) {
         String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
         LOGS.add("[" + ts + "] " + line);
-        while (LOGS.size() > 140) {
+        while (LOGS.size() > 160) {
             LOGS.remove(0);
         }
     }
@@ -69,7 +82,7 @@ public class NodeServerService extends Service {
                 + "  \"file_format_version\": \"1.0.0\",\n"
                 + "  \"ICD\": {\n"
                 + "    \"library_path\": \"" + libDir + "/libvulkan_freedreno.so\",\n"
-                + "    \"api_version\": \"1.3.255\"\n"
+                + "    \"api_version\": \"1.3.296\"\n"
                 + "  }\n"
                 + "}\n";
         try (FileOutputStream fos = new FileOutputStream(icd)) {
@@ -80,24 +93,23 @@ public class NodeServerService extends Service {
         return icd;
     }
 
-    public static String probeGpuDevices(Context ctx) {
+    private static String runProbeBinary(Context ctx, File bin, boolean useTurnip) {
+        if (!bin.exists()) return "(бинарник отсутствует: " + bin.getName() + ")";
         String libDir = ctx.getApplicationInfo().nativeLibraryDir;
-        File bin = new File(libDir, "libllama_server.so");
-        if (!bin.exists()) {
-            return "Бинарник libllama_server.so не найден в " + libDir;
-        }
-        File icd = ensureTurnipIcd(ctx);
         StringBuilder out = new StringBuilder();
         try {
             ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(), "--list-devices");
             Map<String, String> env = pb.environment();
             env.put("LD_LIBRARY_PATH", libDir);
-            env.put("VK_ICD_FILENAMES", icd.getAbsolutePath());
-            env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
-            env.put("VK_LOADER_DEBUG", "error,warn");
-            env.put("TU_DEBUG", "noconform");
-            env.put("MESA_SHADER_CACHE_DIR", ctx.getCacheDir().getAbsolutePath());
-            env.put("XDG_CACHE_HOME", ctx.getCacheDir().getAbsolutePath());
+            if (useTurnip) {
+                File icd = ensureTurnipIcd(ctx);
+                env.put("VK_ICD_FILENAMES", icd.getAbsolutePath());
+                env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
+                env.put("VK_LOADER_DEBUG", "error,warn");
+                env.put("TU_DEBUG", "noconform");
+                env.put("MESA_SHADER_CACHE_DIR", ctx.getCacheDir().getAbsolutePath());
+                env.put("XDG_CACHE_HOME", ctx.getCacheDir().getAbsolutePath());
+            }
             pb.redirectErrorStream(true);
             Process p = pb.start();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
@@ -111,6 +123,18 @@ public class NodeServerService extends Service {
             out.append("Ошибка запуска: ").append(e.getMessage());
         }
         return out.toString().trim();
+    }
+
+    public static String probeGpuDevices(Context ctx) {
+        String libDir = ctx.getApplicationInfo().nativeLibraryDir;
+        StringBuilder res = new StringBuilder();
+        if (Build.VERSION.SDK_INT >= 31) {
+            res.append("[1] System Vulkan 1.3 (Adreno 7xx/8xx + i8mm):\n");
+            res.append(runProbeBinary(ctx, new File(libDir, "libllama_server_sysvk.so"), false)).append("\n\n");
+        }
+        res.append("[2] Mesa Turnip Vulkan 1.3 (KGSL):\n");
+        res.append(runProbeBinary(ctx, new File(libDir, "libllama_server_turnip.so"), true));
+        return res.toString().trim();
     }
 
     @Override
@@ -154,7 +178,7 @@ public class NodeServerService extends Service {
         Notification n = nb
                 .setContentTitle("AI Node LLM Server")
                 .setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
@@ -203,9 +227,9 @@ public class NodeServerService extends Service {
         String modelPath = sp.getString("model_path", "").trim();
         int port = sp.getInt("llm_port", 8080);
         int ctxSize = sp.getInt("ctx_size", 4096);
-        int threads = sp.getInt("threads", 6);
-        boolean useGpu = sp.getBoolean("use_gpu", true);
-        boolean useMtp = sp.getBoolean("use_mtp", true);
+        int threads = sp.getInt("threads", getDefaultThreads());
+        String backendMode = sp.getString("backend_mode", getDefaultBackendMode());
+        boolean useMtp = sp.getBoolean("use_mtp", false);
         String extraArgs = sp.getString("extra_args", "").trim();
 
         if (modelPath.isEmpty() || !new File(modelPath).exists()) {
@@ -213,13 +237,7 @@ public class NodeServerService extends Service {
             return;
         }
         String libDir = getApplicationInfo().nativeLibraryDir;
-        File bin = new File(libDir, "libllama_server.so");
-        if (!bin.exists()) {
-            appendLog("ОШИБКА: libllama_server.so отсутствует в " + libDir);
-            return;
-        }
-
-        launchBinary(bin, libDir, modelPath, port, ctxSize, threads, useGpu, useMtp, extraArgs, true);
+        launchBinary(libDir, modelPath, port, ctxSize, threads, backendMode, useMtp, extraArgs, true);
     }
 
     private static List<String> splitArgs(String raw) {
@@ -250,10 +268,19 @@ public class NodeServerService extends Service {
         return out;
     }
 
-    private void launchBinary(File bin, String libDir, String modelPath, int port, int ctxSize,
-                              int threads, boolean useGpu, boolean useMtp, String extraArgs,
-                              boolean allowCpuFallback) {
-        File icd = ensureTurnipIcd(this);
+    private void launchBinary(String libDir, String modelPath, int port, int ctxSize,
+                              int threads, String backendMode, boolean useMtp,
+                              String extraArgs, boolean allowCpuFallback) {
+        boolean isSysVkBin = MODE_SYSVK_GPU.equals(backendMode) || MODE_CPU_I8MM.equals(backendMode);
+        boolean useGpu = MODE_SYSVK_GPU.equals(backendMode) || MODE_TURNIP_GPU.equals(backendMode);
+        boolean isTurnip = MODE_TURNIP_GPU.equals(backendMode);
+
+        File bin = new File(libDir, isSysVkBin ? "libllama_server_sysvk.so" : "libllama_server_turnip.so");
+        if (!bin.exists()) {
+            appendLog("ОШИБКА: " + bin.getName() + " отсутствует в " + libDir);
+            return;
+        }
+
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
         cmd.add("-m"); cmd.add(modelPath);
@@ -269,7 +296,7 @@ public class NodeServerService extends Service {
             cmd.add("-np");
             cmd.add("1");
         }
-        if (useGpu) {
+        if (isTurnip) {
             if (!extra.contains("-b") && !extra.contains("--batch-size")) {
                 cmd.add("-b");
                 cmd.add("256");
@@ -286,8 +313,8 @@ public class NodeServerService extends Service {
         }
         cmd.addAll(extra);
 
-        appendLog("Запуск llama-server (" + (useGpu ? "GPU Turnip Vulkan" : "CPU")
-                + (useMtp ? " + MTP" : "") + ") порт :" + port + ", ctx=" + ctxSize
+        appendLog("Запуск llama-server (" + backendMode
+                + (useMtp ? " + MTP" : "") + ") порт :" + port + ", ctx=" + ctxSize + ", t=" + threads
                 + (extra.isEmpty() ? "" : ", extra=" + extraArgs));
         long startMs = System.currentTimeMillis();
 
@@ -295,7 +322,8 @@ public class NodeServerService extends Service {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             Map<String, String> env = pb.environment();
             env.put("LD_LIBRARY_PATH", libDir);
-            if (useGpu) {
+            if (isTurnip) {
+                File icd = ensureTurnipIcd(this);
                 env.put("VK_ICD_FILENAMES", icd.getAbsolutePath());
                 env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
                 env.put("TU_DEBUG", "noconform");
@@ -307,8 +335,8 @@ public class NodeServerService extends Service {
             Process p = pb.start();
             llmProc = p;
             LLM_RUNNING = true;
-            ACTIVE_BACKEND = useGpu ? "vulkan_turnip" : "cpu";
-            startForegroundNotif("LLM :" + port + " (" + ACTIVE_BACKEND + (useMtp ? "+MTP" : "") + ") · метрики :" + METRICS_PORT);
+            ACTIVE_BACKEND = backendMode;
+            startForegroundNotif("LLM :" + port + " (" + backendMode + (useMtp ? "+MTP" : "") + ") · метрики :" + METRICS_PORT);
 
             new Thread(() -> {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
@@ -326,8 +354,9 @@ public class NodeServerService extends Service {
                     ACTIVE_BACKEND = "stopped";
                     appendLog("llama-server завершился с кодом " + code + " (работал " + (aliveMs / 1000) + "с)");
                     if (useGpu && allowCpuFallback && aliveMs < 15000L && code != 0) {
-                        appendLog("GPU Turnip не стартовал — авто-откат на нативный CPU...");
-                        launchBinary(bin, libDir, modelPath, port, ctxSize, threads, false, useMtp, extraArgs, false);
+                        String fallbackMode = isSysVkBin ? MODE_CPU_I8MM : MODE_CPU_V82;
+                        appendLog("GPU (" + backendMode + ") не стартовал — авто-откат на " + fallbackMode + "...");
+                        launchBinary(libDir, modelPath, port, ctxSize, threads, fallbackMode, useMtp, extraArgs, false);
                     } else {
                         startForegroundNotif("LLM остановлен · метрики :" + METRICS_PORT);
                     }
