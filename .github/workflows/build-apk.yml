@@ -49,7 +49,7 @@ jobs:
           curl -fsSL "https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages" -o /tmp/vk-build/Packages
 
           python3 - << 'PYEOF'
-          import os, re, shutil, subprocess, urllib.request
+          import os, re, shutil, subprocess
 
           REPO = "https://packages-cf.termux.dev/apt/termux-main/"
           ROOT = "/tmp/termux-root"
@@ -90,7 +90,7 @@ jobs:
               fn, dep_list = pkgs[p]
               deb_path = f"/tmp/vk-build/{p}.deb"
               print(f"Downloading {p}: {fn}", flush=True)
-              urllib.request.urlretrieve(REPO + fn, deb_path)
+              subprocess.check_call(["curl", "-fsSL", REPO + fn, "-o", deb_path])
               subprocess.check_call(["dpkg-deb", "-x", deb_path, ROOT])
               for d in dep_list:
                   if d not in visited and d not in SKIP_PKGS:
