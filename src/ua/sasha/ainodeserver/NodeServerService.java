@@ -96,6 +96,8 @@ public class NodeServerService extends Service {
             env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
             env.put("VK_LOADER_DEBUG", "error,warn");
             env.put("TU_DEBUG", "noconform");
+            env.put("MESA_SHADER_CACHE_DIR", ctx.getCacheDir().getAbsolutePath());
+            env.put("XDG_CACHE_HOME", ctx.getCacheDir().getAbsolutePath());
             pb.redirectErrorStream(true);
             Process p = pb.start();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
@@ -263,6 +265,20 @@ public class NodeServerService extends Service {
         cmd.add("--flash-attn"); cmd.add("auto");
 
         List<String> extra = splitArgs(extraArgs);
+        if (!extra.contains("-np") && !extra.contains("--parallel")) {
+            cmd.add("-np");
+            cmd.add("1");
+        }
+        if (useGpu) {
+            if (!extra.contains("-b") && !extra.contains("--batch-size")) {
+                cmd.add("-b");
+                cmd.add("256");
+            }
+            if (!extra.contains("-ub") && !extra.contains("--ubatch-size")) {
+                cmd.add("-ub");
+                cmd.add("128");
+            }
+        }
         boolean hasCustomSpec = extra.contains("--spec-type");
         if (useMtp && !hasCustomSpec) {
             cmd.add("--spec-type");
@@ -283,6 +299,9 @@ public class NodeServerService extends Service {
                 env.put("VK_ICD_FILENAMES", icd.getAbsolutePath());
                 env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
                 env.put("TU_DEBUG", "noconform");
+                env.put("GGML_VK_MAX_NODES_PER_SUBMIT", "10");
+                env.put("MESA_SHADER_CACHE_DIR", getCacheDir().getAbsolutePath());
+                env.put("XDG_CACHE_HOME", getCacheDir().getAbsolutePath());
             }
             pb.redirectErrorStream(true);
             Process p = pb.start();
