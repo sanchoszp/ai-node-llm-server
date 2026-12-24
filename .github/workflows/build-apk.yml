@@ -50,27 +50,18 @@ jobs:
           cmake -S Vulkan-Headers -B Vulkan-Headers/build -G Ninja -DCMAKE_INSTALL_PREFIX=/tmp/vk-headers
           cmake --install Vulkan-Headers/build
 
-          git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Loader.git
-          cmake -S Vulkan-Loader -B Vulkan-Loader/build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-28 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DVULKAN_HEADERS_INSTALL_DIR=/tmp/vk-headers \
-            -DBUILD_TESTS=OFF \
-            -DENABLE_WERROR=OFF \
-            -DBUILD_WSI_XCB_SUPPORT=OFF \
-            -DBUILD_WSI_XLIB_SUPPORT=OFF \
-            -DBUILD_WSI_WAYLAND_SUPPORT=OFF \
-            -DBUILD_WSI_DIRECTFB_SUPPORT=OFF \
-            -DBUILD_WSI_SCREEN_QNX_SUPPORT=OFF
-          cmake --build Vulkan-Loader/build -j "$(nproc)"
-
-          VK_SO=$(find Vulkan-Loader/build -name 'libvulkan.so*' -type f | head -n 1)
+          # Fetch prebuilt Android aarch64 Khronos Vulkan Loader (bionic-patched, supports VK_ICD_FILENAMES)
+          PKG_FILE=$(curl -fsSL "https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages" | python3 -c 'import sys; blocks=sys.stdin.read().split("\n\n"); print(next((line.split(": ",1)[1].strip() for b in blocks if "Package: vulkan-loader-generic\n" in b for line in b.splitlines() if line.startswith("Filename: ")), ""))')
+          echo "Downloading vulkan-loader-generic: $PKG_FILE"
+          curl -fSL "https://packages-cf.termux.dev/apt/termux-main/$PKG_FILE" -o /tmp/vk-build/vkloader.deb
+          mkdir -p /tmp/vk-build/deb-out
+          dpkg-deb -x /tmp/vk-build/vkloader.deb /tmp/vk-build/deb-out
+          VK_SO=$(find /tmp/vk-build/deb-out -name 'libvulkan.so*' -type f | head -n 1)
           cp "$VK_SO" /tmp/vk-lib/libvkloader.so
+          patchelf --remove-rpath /tmp/vk-lib/libvkloader.so || true
           patchelf --set-soname libvkloader.so /tmp/vk-lib/libvkloader.so
           cp /tmp/vk-lib/libvkloader.so "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvkloader.so"
-          readelf -d "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvkloader.so" | grep SONAME
+          readelf -d "$GITHUB_WORKSPACE/jniLibs/arm64-v8a/libvkloader.so" | grep -E "SONAME|NEEDED"
 
       - name: Fetch Mesa Turnip Adreno 6xx driver (libvulkan_freedreno.so)
         run: |
