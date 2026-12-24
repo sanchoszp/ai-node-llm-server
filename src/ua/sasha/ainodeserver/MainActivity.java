@@ -50,7 +50,9 @@ public class MainActivity extends Activity {
     private EditText portInput;
     private EditText ctxInput;
     private EditText threadsInput;
+    private EditText extraArgsInput;
     private CheckBox gpuCheck;
+    private CheckBox mtpCheck;
     private CheckBox autoStartCheck;
     private CheckBox wakeCheck;
 
@@ -80,7 +82,7 @@ public class MainActivity extends Activity {
         root.setPadding(32, 42, 32, 48);
 
         TextView title = new TextView(this);
-        title.setText("⚡ AI Node LLM Server v1.0 (Turnip Vulkan)");
+        title.setText("⚡ AI Node LLM Server v1.1 (Turnip Vulkan)");
         title.setTextColor(Color.parseColor("#38BDF8"));
         title.setTextSize(20);
         title.setTypeface(null, Typeface.BOLD);
@@ -178,10 +180,16 @@ public class MainActivity extends Activity {
         row.addView(labeledBox("Потоки CPU", threadsInput), m2);
         root.addView(row);
 
+        extraArgsInput = makeTextInput(sp.getString("extra_args", ""), "Напр.: -ctk q8_0 -ctv q8_0 --spec-draft-n-max 2");
+        LinearLayout extraBox = labeledBox("Доп. флаги llama-server (необязательно)", extraArgsInput);
+        root.addView(extraBox, marginTop(8));
+
         gpuCheck = makeCheck("GPU: Mesa Turnip Vulkan 1.3 (-ngl 99, авто-откат на CPU)", sp.getBoolean("use_gpu", true));
+        mtpCheck = makeCheck("Спекулятивное декодирование MTP (--spec-type draft-mtp)", sp.getBoolean("use_mtp", true));
         autoStartCheck = makeCheck("Автозапуск LLM при старте пульта", sp.getBoolean("auto_start_llm", false));
         wakeCheck = makeCheck("Держать CPU + Wi-Fi активными (WakeLock)", sp.getBoolean("keep_awake", true));
         root.addView(gpuCheck);
+        root.addView(mtpCheck);
         root.addView(autoStartCheck);
         root.addView(wakeCheck);
 
@@ -425,11 +433,14 @@ public class MainActivity extends Activity {
         int port = parseInt(portInput.getText().toString(), 8080);
         int ctx = parseInt(ctxInput.getText().toString(), 4096);
         int thr = parseInt(threadsInput.getText().toString(), 6);
+        String extra = extraArgsInput.getText().toString().trim();
         sp.edit()
                 .putInt("llm_port", port)
                 .putInt("ctx_size", ctx)
                 .putInt("threads", thr)
+                .putString("extra_args", extra)
                 .putBoolean("use_gpu", gpuCheck.isChecked())
+                .putBoolean("use_mtp", mtpCheck.isChecked())
                 .putBoolean("auto_start_llm", autoStartCheck.isChecked())
                 .putBoolean("keep_awake", wakeCheck.isChecked())
                 .apply();
@@ -496,7 +507,23 @@ public class MainActivity extends Activity {
         e.setText(val);
         e.setHint(hint);
         e.setTextColor(Color.WHITE);
+        e.setHintTextColor(Color.parseColor("#64748B"));
         e.setBackgroundColor(Color.parseColor("#1E293B"));
+        e.setPadding(16, 12, 16, 12);
+        return e;
+    }
+
+    private EditText makeTextInput(String val, String hint) {
+        EditText e = new EditText(this);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        e.setText(val);
+        e.setHint(hint);
+        e.setTextColor(Color.WHITE);
+        e.setHintTextColor(Color.parseColor("#64748B"));
+        e.setBackgroundColor(Color.parseColor("#1E293B"));
+        e.setTypeface(Typeface.MONOSPACE);
+        e.setTextSize(12);
+        e.setSingleLine(true);
         e.setPadding(16, 12, 16, 12);
         return e;
     }

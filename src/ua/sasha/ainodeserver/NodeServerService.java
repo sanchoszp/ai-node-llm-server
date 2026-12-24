@@ -93,6 +93,8 @@ public class NodeServerService extends Service {
             Map<String, String> env = pb.environment();
             env.put("LD_LIBRARY_PATH", libDir);
             env.put("VK_ICD_FILENAMES", icd.getAbsolutePath());
+            env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
+            env.put("VK_LOADER_DEBUG", "error,warn");
             env.put("TU_DEBUG", "noconform");
             pb.redirectErrorStream(true);
             Process p = pb.start();
@@ -201,6 +203,8 @@ public class NodeServerService extends Service {
         int ctxSize = sp.getInt("ctx_size", 4096);
         int threads = sp.getInt("threads", 6);
         boolean useGpu = sp.getBoolean("use_gpu", true);
+        boolean useMtp = sp.getBoolean("use_mtp", true);
+        String extraArgs = sp.getString("extra_args", "").trim();
 
         if (modelPath.isEmpty() || !new File(modelPath).exists()) {
             appendLog("ОШИБКА: модель не выбрана или файл не найден: " + modelPath);
@@ -213,10 +217,40 @@ public class NodeServerService extends Service {
             return;
         }
 
-        launchBinary(bin, libDir, modelPath, port, ctxSize, threads, useGpu, true);
+        launchBinary(bin, libDir, modelPath, port, ctxSize, threads, useGpu, useMtp, extraArgs, true);
     }
 
-    private void launchBinary(File bin, String libDir, String modelPath, int port, int ctxSize, int threads, boolean useGpu, boolean allowCpuFallback) {
+    private static List<String> splitArgs(String raw) {
+        List<String> out = new ArrayList<>();
+        if (raw == null || raw.isEmpty()) return out;
+        StringBuilder cur = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                } else {
+                    cur.append(c);
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (Character.isWhitespace(c)) {
+                if (cur.length() > 0) {
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (cur.length() > 0) out.add(cur.toString());
+        return out;
+    }
+
+    private void launchBinary(File bin, String libDir, String modelPath, int port, int ctxSize,
+                              int threads, boolean useGpu, boolean useMtp, String extraArgs,
+                              boolean allowCpuFallback) {
         File icd = ensureTurnipIcd(this);
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
@@ -228,7 +262,17 @@ public class NodeServerService extends Service {
         cmd.add("-ngl"); cmd.add(useGpu ? "99" : "0");
         cmd.add("--flash-attn"); cmd.add("auto");
 
-        appendLog("Запуск llama-server (" + (useGpu ? "GPU Turnip Vulkan" : "CPU") + ") порт :" + port + ", ctx=" + ctxSize);
+        List<String> extra = splitArgs(extraArgs);
+        boolean hasCustomSpec = extra.contains("--spec-type");
+        if (useMtp && !hasCustomSpec) {
+            cmd.add("--spec-type");
+            cmd.add("draft-mtp");
+        }
+        cmd.addAll(extra);
+
+        appendLog("Запуск llama-server (" + (useGpu ? "GPU Turnip Vulkan" : "CPU")
+                + (useMtp ? " + MTP" : "") + ") порт :" + port + ", ctx=" + ctxSize
+                + (extra.isEmpty() ? "" : ", extra=" + extraArgs));
         long startMs = System.currentTimeMillis();
 
         try {
@@ -237,6 +281,7 @@ public class NodeServerService extends Service {
             env.put("LD_LIBRARY_PATH", libDir);
             if (useGpu) {
                 env.put("VK_ICD_FILENAMES", icd.getAbsolutePath());
+                env.put("VK_DRIVER_FILES", icd.getAbsolutePath());
                 env.put("TU_DEBUG", "noconform");
             }
             pb.redirectErrorStream(true);
@@ -244,7 +289,7 @@ public class NodeServerService extends Service {
             llmProc = p;
             LLM_RUNNING = true;
             ACTIVE_BACKEND = useGpu ? "vulkan_turnip" : "cpu";
-            startForegroundNotif("LLM :" + port + " (" + ACTIVE_BACKEND + ") · метрики :" + METRICS_PORT);
+            startForegroundNotif("LLM :" + port + " (" + ACTIVE_BACKEND + (useMtp ? "+MTP" : "") + ") · метрики :" + METRICS_PORT);
 
             new Thread(() -> {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
@@ -263,7 +308,7 @@ public class NodeServerService extends Service {
                     appendLog("llama-server завершился с кодом " + code + " (работал " + (aliveMs / 1000) + "с)");
                     if (useGpu && allowCpuFallback && aliveMs < 15000L && code != 0) {
                         appendLog("GPU Turnip не стартовал — авто-откат на нативный CPU...");
-                        launchBinary(bin, libDir, modelPath, port, ctxSize, threads, false, false);
+                        launchBinary(bin, libDir, modelPath, port, ctxSize, threads, false, useMtp, extraArgs, false);
                     } else {
                         startForegroundNotif("LLM остановлен · метрики :" + METRICS_PORT);
                     }
